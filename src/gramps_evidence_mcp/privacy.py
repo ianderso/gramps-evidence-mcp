@@ -109,5 +109,8 @@ def redacted_stub(gramps_id: str | None, handle: str | None) -> dict:
         "handle": handle,
         "redacted": True,
         "reason": "living-or-private",
-        "note": "Withheld from bulk output; fetch directly by id if intended.",
+        "note": "Withheld because this person is flagged private or counts as probably "
+        "living: no death is recorded, and no birth year or one under "
+        f"{LIVING_THRESHOLD_YEARS} years ago. get_person shows the record. To include "
+        "them in a list or a walk of the tree, pass include_private=true, if the user asked.",
     }

@@ -536,7 +536,7 @@ unfiltered listing of the first 200 objects.
 
 | Tool | Purpose |
 | --- | --- |
-| `query_objects` | **Filter any collection server-side with GrampsQL.** The workhorse for audits — read the syntax traps below. |
+| `query_objects` | **Filter any collection server-side with GrampsQL** (`gql`, up to gramps-webapi 3.25) **or `where_expr`** (3.26 and later, which removed GrampsQL). The workhorse for audits — read the syntax traps below. |
 | `get_backlinks` | What references this object — the only correct way to ask "is this source cited?". |
 | `find_duplicates` | Candidate duplicates by strategy: `media_checksum`, `source_title`, `citation_page`, `vital_events`, `person_name`. |
 | `list_unsourced_facts` | Events with no citation, or tagged `UNSOURCED`. |
@@ -586,8 +586,9 @@ background jobs `list_jobs` reports.
 ### Querying with GrampsQL
 
 `query_objects` filters in the database rather than pulling a collection and
-sifting it in Python. The syntax has traps, verified on every CI run against
-gramps-webapi 3.21.1, 3.22.3 and 3.23.1:
+sifting it in Python. The GrampsQL syntax has traps, verified on every CI run
+against gramps-webapi 3.21.1, 3.22.3 and 3.23.1 (3.26 removed GrampsQL; it has
+`where_expr`, below):
 
 - Equality is a **single `=`**. `page == ""` is a parse error.
 - `~` is substring: `description ~ "1871"`.
@@ -756,7 +757,7 @@ privacy filter on each bulk output, and the error envelope every tool returns
 instead of raising.
 
 A second suite, `tests/live`, runs against a real, throwaway gramps-webapi --
-3.21.1, 3.22.3 and 3.23.1 in CI, installed from PyPI with no Docker needed. It checks
+3.21.1, 3.22.3, 3.23.1 and 3.26.0 in CI, installed from PyPI with no Docker needed. It checks
 every server behaviour [docs/PITFALLS.md](docs/PITFALLS.md) describes, drives
 the tools end to end, and runs the same scenarios against the fake and the
 server and requires the same answers, so the fake cannot drift from what it
@@ -769,7 +770,10 @@ stands in for. [CONTRIBUTING.md](CONTRIBUTING.md) says how to run it.
 ## Limitations
 
 - **Requires gramps-webapi 3.21 or later** (Gramps 6.0); tested on every CI
-  run against 3.21.1, 3.22.3 and 3.23.1. On an older server every tool answers with an
+  run against 3.21.1, 3.22.3, 3.23.1 and 3.26.0. 3.26 changed the query
+  language (section 33 of [docs/PITFALLS.md](docs/PITFALLS.md)) and is
+  supported. 3.24 and 3.25 were not run; their source still takes the older query body and `gql`,
+  so they are sent what 3.23 was. On an older server every tool answers with an
   `unsupported_server` error naming its version: 3.20 lacks the query
   endpoints the searches and privacy filter use. Your instance's
   `/api/openapi.json` is authoritative — check it if a call behaves
@@ -809,7 +813,7 @@ src/gramps_evidence_mcp/    the MCP server
   ocr.py                    ocr_media's routing, images, archives and Transkribus
   config.py                 env vars + TOML
 tests/                      against an in-memory fake; no live server needed
-  live/                     against a throwaway gramps-webapi (CI: 3.21.1, 3.22.3, 3.23.1)
+  live/                     against a throwaway gramps-webapi (CI: 3.21.1, 3.22.3, 3.23.1, 3.26.0)
 docker/                     docker-compose for a local Gramps Web
 docs/
   ARCHITECTURE.md           how the server is put together

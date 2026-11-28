@@ -37,6 +37,7 @@ from .client import (
     UnsupportedServerError,
 )
 from .config import Config
+from .goql import QueryTranslationError
 from .models import (
     ChildLink,
     CitationEdit,
@@ -130,6 +131,23 @@ _PERSON_COLUMNS = (
 #: Gramps' "Not included"; its default, 99, includes them with all data.
 _REPORT_PRIVACY_OPTIONS: dict[str, Any] = {"living_people": 0, "incl_private": False}
 
+#: Report options the server rejects whenever they appear (gramps-webapi's
+#: report resource answers ``abort(422)`` for ``of``, the output file).
+_REPORT_REFUSED_OPTIONS = ("of",)
+
+#: The namespaces custom filters exist in, by object type.
+_FILTER_TYPES = (
+    "person",
+    "family",
+    "event",
+    "place",
+    "citation",
+    "source",
+    "repository",
+    "media",
+    "note",
+)
+
 #: The built-in person filters ``GET /api/facts/`` accepts. Each is anchored
 #: on one person, passed as ``handle``; any other name is a saved custom
 #: filter, which takes no anchor.
@@ -175,6 +193,44 @@ class UnknownTypeError(ValueError):
     Gramps would store it as a new custom type rather than refuse it, which
     is how a typo becomes part of the vocabulary for good.
     """
+
+
+def _report_option_string(value: Any) -> str:
+    """A report option as the server wants it: text, booleans as Gramps spells them.
+
+    A list is joined with spaces, which is how Gramps reads a list of ids.
+    """
+    if isinstance(value, bool):
+        return "True" if value else "False"
+    if isinstance(value, (list, tuple)):
+        return " ".join(str(item) for item in value)
+    return str(value)
+
+
+def _filter_namespace(namespace: str) -> tuple[str, str] | None:
+    """Resolve a filter namespace to ``(URL segment, class name)``, or None.
+
+    The server spells it two ways: the URL takes the plural collection
+    (``people``, ``families``, ``media``) and the body takes the class
+    (``Person``, ``Family``, ``Media``). Adding an "s" to one gives the other
+    for only some of them (``persons``, ``familys``), so both come from
+    :data:`ENDPOINTS`. Either spelling, or the object type, is accepted.
+    """
+    wanted = (namespace or "").strip().lower()
+    for object_type in _FILTER_TYPES:
+        if wanted in (object_type, ENDPOINTS[object_type]):
+            return ENDPOINTS[object_type], object_type.capitalize()
+    return None
+
+
+def _unknown_filter_namespace(namespace: str) -> dict:
+    """The error for a namespace that names no kind of record."""
+    return {
+        "error": "unknown_namespace",
+        "message": f"{namespace!r} is not a filter namespace. Use one of: "
+        + ", ".join(f"{t.capitalize()} ({ENDPOINTS[t]})" for t in _FILTER_TYPES)
+        + ".",
+    }
 
 
 class GrampsService:
@@ -1270,6 +1326,14 @@ class GrampsService:
             return self._ref_names_in_tree[key]
         if '"' in name or "\\" in name:
             return None  # no way to quote it in GrampsQL
+        if await self.client.uses_goql():
+            # 3.26 has no GrampsQL, and its replacement cannot ask this: the
+            # name sits two lists deep (a person's event references, each
+            # with its attributes) and a comprehension takes one list. So the
+            # tree's own spelling is not looked up, and the name is used as
+            # given. The only loss is a differing capitalisation of a name
+            # that no other record carries (docs/PITFALLS.md section 29).
+            return None
         rows = await self.client.list_objects(
             "person",
             gql=f'event_ref_list.any.attribute_list.any.type.string = "{name}"',
@@ -4037,12 +4101,17 @@ class GrampsService:
         limit: int = 200,
         page: int = 1,
         backlinks: bool = False,
+        where_expr: str | None = None,
     ) -> dict:
         """Filtered collection read -- the workhorse for audit passes.
 
         Filtering happens SERVER-side (see client.GQL_NOTES for the GrampsQL
         syntax and its traps). Pulling a whole collection and filtering it in
         Python is slow enough on a real tree to time out.
+
+        gramps-webapi 3.26 removed GrampsQL: there ``gql`` is refused with a
+        message saying so, and ``where_expr`` (Python-like, ``==`` for equals)
+        does the same job. ``where_expr`` is refused on an older server.
 
         Unless ``expose_private`` is set, a record flagged private comes back
         as a redacted stub, and so does a probably-living person, judged by
@@ -4070,14 +4139,18 @@ class GrampsService:
             total = len(rows)
             truncated = False
         else:
-            rows = await self.client.list_objects(
-                object_type,
-                gql=gql,
-                handles=handles,
-                keys=keys,
-                sort=sort,
-                backlinks=backlinks,
-            )
+            try:
+                rows = await self.client.list_objects(
+                    object_type,
+                    gql=gql,
+                    where_expr=where_expr,
+                    handles=handles,
+                    keys=keys,
+                    sort=sort,
+                    backlinks=backlinks,
+                )
+            except QueryTranslationError as exc:
+                return {"error": "unsupported_query", "message": str(exc)}
             total = len(rows)
             start = (max(page, 1) - 1) * limit
             rows = rows[start : start + limit]
@@ -4099,13 +4172,15 @@ class GrampsService:
             ]
         out = {
             "object_type": object_type,
-            "query": gql,
+            "query": gql or where_expr,
             "total_matched": total,
             "returned": len(rows),
             "truncated": truncated,
             "results": rows,
             "redacted_count": redacted,
-            "note": "Filtered server-side. " + GQL_NOTES if gql else None,
+            "note": "Filtered server-side. " + GQL_NOTES
+            if gql
+            else ("Filtered server-side with where_expr." if where_expr else None),
         }
         if membership and not total:
             # Nothing matched a test of whether a handle is listed: say what
@@ -5616,8 +5691,11 @@ class GrampsService:
         checksum = hashlib.md5(content).hexdigest()  # noqa: S324 - matches Gramps' own
 
         if dedup_by_checksum:
-            existing = await self.client.list_objects(
-                "media", gql=f'checksum = "{checksum}"', keys="handle,gramps_id,desc"
+            existing = await self.client.list_where(
+                "media",
+                gql=f'checksum = "{checksum}"',
+                where_expr=f"checksum == '{checksum}'",
+                keys="handle,gramps_id,desc",
             )
             if existing:
                 hit = existing[0]
@@ -6910,8 +6988,8 @@ class GrampsService:
         report_id : str
             The report to run.
         options : dict, optional
-            Overrides for the report's defaults. Merged over them rather than
-            replacing, because a partial option dict makes most reports fail.
+            Overrides for the report's defaults. Only these are sent (as
+            strings); the server supplies the rest.
         locale : str, optional
             Language for the output.
 
@@ -6930,18 +7008,25 @@ class GrampsService:
         the caller passes still wins.
         """
         overrides = dict(options or {})
+        # The server names a report's output file itself and refuses a request
+        # that sets ``of`` with an unexplained 422 -- including the default it
+        # reports for it, which would otherwise be sent straight back.
+        ignored = [key for key in _REPORT_REFUSED_OPTIONS if overrides.pop(key, None) is not None]
         defaults: dict[str, Any] = {}
-        if overrides or not self.exposing_private:
+        if not self.exposing_private:
             defaults = (await self.get_report_options(report_id)).get("default_options") or {}
         private_safe: dict[str, Any] = {}
         if not self.exposing_private:
             for key, value in _REPORT_PRIVACY_OPTIONS.items():
                 if key in defaults and key not in overrides:
                     private_safe[key] = value
-        merged: dict[str, Any] = {}
-        if overrides or private_safe:
-            merged = {**defaults, **private_safe, **overrides}
-        raw = await self.client.run_report(report_id, merged or None, locale)
+        # Only what changed is sent: the server fills in the rest, checks each value
+        # it is given (a person option must name a real person, so the default ``pid``
+        # of "" would be refused) and wants every one as a string, a number or a
+        # boolean included. Seen on 3.21.1 and on 3.26.0 (docs/PITFALLS.md section 34).
+        merged = {**private_safe, **{k: v for k, v in overrides.items() if v is not None}}
+        sent = {k: _report_option_string(v) for k, v in merged.items()}
+        raw = await self.client.run_report(report_id, sent or None, locale)
         task_id = _task_id_from(raw)
         return {
             "report_id": report_id,
@@ -6952,6 +7037,14 @@ class GrampsService:
                 f"Report submitted; poll get_job('{task_id}')." if task_id else "Report generated."
             ),
             "raw": raw,
+            **(
+                {
+                    "ignored_options": ignored,
+                    "ignored_note": "The server chooses the output file; it refuses 'of'.",
+                }
+                if ignored
+                else {}
+            ),
         }
 
     # ------------------------------------------------------------------ #
@@ -7046,24 +7139,31 @@ class GrampsService:
         dict
             The created filter, or an error envelope from the server.
         """
+        resolved = _filter_namespace(namespace)
+        if resolved is None:
+            return _unknown_filter_namespace(namespace)
+        segment, class_name = resolved
         body = {
             "name": name,
-            "namespace": namespace,
+            "namespace": class_name,
             "function": function,
             "invert": invert,
             "rules": rules,
         }
         if comment:
             body["comment"] = comment
-        result = await self.client.create_filter(namespace.lower() + "s", body)
-        logger.info("created a custom filter in %s", namespace)
-        return {"namespace": namespace, "name": name, "result": result}
+        result = await self.client.create_filter(segment, body)
+        logger.info("created a custom filter in %s", class_name)
+        return {"namespace": class_name, "name": name, "result": result}
 
     async def delete_filter(self, namespace: str, name: str) -> dict:
-        """Delete a custom filter by name."""
-        await self.client.delete_filter(namespace, name)
-        logger.info("deleted a custom filter from %s", namespace)
-        return {"namespace": namespace, "name": name, "deleted": True}
+        """Delete a custom filter by name; the namespace may be ``Person`` or ``people``."""
+        resolved = _filter_namespace(namespace)
+        if resolved is None:
+            return _unknown_filter_namespace(namespace)
+        await self.client.delete_filter(resolved[0], name)
+        logger.info("deleted a custom filter from %s", resolved[1])
+        return {"namespace": resolved[1], "name": name, "deleted": True}
 
     # ------------------------------------------------------------------ #
     # consolidated timelines, task list, one transaction
@@ -7342,7 +7442,10 @@ class GrampsService:
         if after:
             body["after"] = after
 
-        rows, total, cursor = await self.client.structured_query(object_type, body)
+        try:
+            rows, total, cursor = await self.client.structured_query(object_type, body)
+        except QueryTranslationError as exc:
+            return {"error": "unsupported_query", "message": str(exc)}
 
         redacted = 0
         if filtering:

@@ -526,7 +526,7 @@ async def test_a_dna_match_with_a_parent_is_placed_by_the_server(live):
     assert out["changed"] is True, out
 
     (raw,) = await live.client.dna_matches(child["handle"])
-    assert set(raw) == {
+    expected = {
         "handle",
         "segments",
         "relation",
@@ -534,7 +534,10 @@ async def test_a_dna_match_with_a_parent_is_placed_by_the_server(live):
         "ancestor_profiles",
         "person_ref_idx",
         "note_handles",
-    }, sorted(raw)
+    }
+    if live_version() >= (3, 26):
+        expected.add("distance")  # 3.26 adds the number of steps to the common ancestor
+    assert set(raw) == expected, sorted(raw)
     assert raw["ancestor_handles"] == [mother["handle"]]
 
     (match,) = (await live("get_dna_matches", person=child["gramps_id"]))["matches"]
@@ -881,3 +884,56 @@ async def test_ocr_media_routes_print_handwriting_and_a_scanned_pdf(live, tmp_pa
     from_pdf = await live("ocr_media", media=scan["gramps_id"], doc_type="hand")
     assert from_pdf["image"]["sent"] == [900, 1200], from_pdf
     assert (await live("ocr_media", media=scan["gramps_id"]))["error"] == "tesseract_cannot_read"
+
+
+# --------------------------------------------------------------------------- #
+# Filters and reports
+# --------------------------------------------------------------------------- #
+@pytest.mark.parametrize(
+    ("given", "plural"),
+    [
+        ("Person", "people"),
+        ("Family", "families"),
+        ("Event", "events"),
+        ("Place", "places"),
+        ("Citation", "citations"),
+        ("Source", "sources"),
+        ("Repository", "repositories"),
+        ("Media", "media"),
+        ("Note", "notes"),
+    ],
+)
+async def test_a_custom_filter_is_created_listed_and_deleted_in_every_namespace(
+    live, given, plural
+):
+    """The URL takes the plural collection and the body the class; "Family" + "s" is a 404."""
+    name = f"Spelling {given}"
+    rules = [{"name": "HasTag", "values": ["nothing"], "regex": False}]
+    made = await live("create_filter", namespace=given, name=name, rules=rules)
+    assert "error" not in made, made
+    listed = await live("list_custom_filters", namespace=plural)
+    assert any(f["name"] == name for f in listed[plural]), listed
+    gone = await live("delete_filter", namespace=given, name=name)
+    assert gone["deleted"] is True, gone
+    listed = await live("list_custom_filters", namespace=plural)
+    assert not any(f["name"] == name for f in listed[plural])
+
+
+async def test_a_report_runs_with_only_the_options_that_changed(live):
+    """The server fills in the defaults, and refuses ``of`` and any option that is not text."""
+    defaults = (await live("get_report_options", report_id="summary"))["default_options"]
+    assert "of" in defaults  # reported, and refused if sent back (3.21.1 and 3.26.0)
+    # The default format, "print", is a 500 on 3.21 to 3.23 ("MIME type .print not
+    # found"), so an older server is given a real one; 3.26 takes the default.
+    for options in ({"off": "html"}, None) if live_version() >= (3, 26) else ({"off": "html"},):
+        out = await live("run_report", report_id="summary", options=options)
+        assert "error" not in out, out
+        assert out["task_id"] or out["file_name"], out
+    # Numbers and a person's id, which the server wants as text and checks exists. The
+    # person has no dates, so the privacy default (living people left out) would
+    # make the report say they are not in the database; the caller asks for them.
+    (person,) = await _people(live, "Ada")
+    options = {"pid": person["gramps_id"], "maxgen": 2, "off": "html", "living_people": 99}
+    out = await live("run_report", report_id="ancestor_report", options=options)
+    assert "error" not in out, out
+    assert out["task_id"] or out["file_name"], out

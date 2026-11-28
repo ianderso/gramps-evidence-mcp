@@ -39,6 +39,9 @@ uv pip install -q --python "$dir/venv/bin/python" -r "$lock" >&2
 
 # The settings the official image sets (its Dockerfile), under DIR.
 mkdir -p "$dir"/{home,grampsdb,media,export,reports,thumbnails,request_cache,persistent_cache}
+# Gramps keeps its custom filters in GRAMPSHOME/gramps/gramps60/ and does not create the
+# directory itself; the official image has it, so a filter written here is a 500 without it.
+mkdir -p "$dir/home/gramps/gramps60"
 touch "$dir/config.cfg"
 export GRAMPSHOME="$dir/home"
 export GRAMPS_DATABASE_PATH="$dir/grampsdb"

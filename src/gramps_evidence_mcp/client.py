@@ -29,6 +29,8 @@ from urllib.parse import quote
 
 import httpx
 
+from .goql import QueryTranslationError, parse_version, translate_query_body, uses_goql
+
 logger = logging.getLogger("gramps_evidence_mcp.client")
 
 # gramps-webapi object type -> REST collection segment.
@@ -73,6 +75,11 @@ FACTS_TIMEOUT = 180.0
 #: following each note's handle 38 s -- the last two at or past the 30 s
 #: default, which failed as a timeout with no message (TOOL-REQUESTS #27).
 GQL_TIMEOUT = 120.0
+
+#: Seconds a read of the server's version is kept before the metadata is asked
+#: again. Long enough that a burst of queries costs one request, short enough
+#: that an upgrade is seen within minutes.
+_API_VERSION_TTL = 300.0
 
 #: Seconds between polls of a background task the client waits on itself:
 #: Tesseract's reading of one page, which a server with a task queue answers
@@ -225,6 +232,8 @@ class GrampsWebClient:
         self._access: str | None = None
         self._refresh: str | None = None
         self._renewing = asyncio.Lock()
+        self._api_version: tuple[int, int] | None = None
+        self._api_version_read_at = float("-inf")
         self._http = httpx.AsyncClient(base_url=self._base, timeout=timeout)
 
     # ----- lifecycle -----
@@ -472,6 +481,7 @@ class GrampsWebClient:
         *,
         rules: dict | None = None,
         gql: str | None = None,
+        where_expr: str | None = None,
         handles: list[str] | str | None = None,
         gramps_id: str | None = None,
         dates: str | None = None,
@@ -499,18 +509,27 @@ class GrampsWebClient:
         ``gql``
             A GrampsQL expression over the raw object JSON, e.g.
             ``'confidence >= 3 AND page = ""'``. See :data:`GQL_NOTES`.
+            gramps-webapi 3.26 removed it; see ``where_expr``.
+        ``where_expr``
+            The 3.26 replacement: an "almost Python" expression, e.g.
+            ``"confidence >= 3 and page == ''"``, sent as a ``MatchesQuery``
+            rule. Only a 3.26 or later server has it.
         ``rules``
-            Gramps' own filter-rule objects, for what GrampsQL cannot express.
+            Gramps' own filter-rule objects, for what neither can express.
 
         Parameters
         ----------
         object_type : str
             Key of :data:`ENDPOINTS`.
         rules : dict, optional
-            Gramps filter-rule object, JSON-encoded into the query.
+            Gramps filter-rule object, JSON-encoded into the query. Not
+            combinable with ``where_expr``.
         gql : str, optional
             A GrampsQL expression, allowed :data:`GQL_TIMEOUT` seconds.
             (gramps-webapi 3.23 removed ``oql``, which no tool used.)
+        where_expr : str, optional
+            An expression in the language of gramps-object-query-language,
+            allowed :data:`GQL_TIMEOUT` seconds.
         handles : list of str or str, optional
             Explicit handles to fetch.
         gramps_id, dates, filter_name, sort, locale : str, optional
@@ -526,7 +545,30 @@ class GrampsWebClient:
         -------
         list of dict
             Matching objects. A single-object response is wrapped in a list.
+
+        Raises
+        ------
+        QueryTranslationError
+            If ``gql`` is given to a server that removed it, ``where_expr`` to
+            one that has not got it, or both ``where_expr`` and ``rules``.
         """
+        if gql or where_expr:
+            goql = await self.uses_goql()
+            if gql and goql:
+                raise QueryTranslationError(
+                    "This server (gramps-webapi 3.26 or later) no longer has GrampsQL, so gql "
+                    "cannot be used. Pass where_expr instead: Python-like, == for equals, "
+                    "text in single quotes, e.g. \"primary_name.first_name == 'Anna'\"."
+                )
+            if where_expr and not goql:
+                raise QueryTranslationError(
+                    "where_expr needs gramps-webapi 3.26 or later; this server is older. "
+                    "Use gql instead."
+                )
+            if where_expr and rules is not None:
+                raise QueryTranslationError("Pass where_expr or rules, not both.")
+        if where_expr:
+            rules = {"rules": [{"name": "MatchesQuery", "values": [where_expr]}]}
         params: dict[str, Any] = {}
         if rules is not None:
             import json as _json
@@ -557,10 +599,39 @@ class GrampsWebClient:
             "GET",
             self._collection(object_type),
             params=params or None,
-            timeout=max(self._timeout, GQL_TIMEOUT) if gql else None,
+            timeout=max(self._timeout, GQL_TIMEOUT) if gql or where_expr else None,
         )
         data = resp.json()
         return data if isinstance(data, list) else [data]
+
+    async def list_where(
+        self, object_type: str, *, gql: str, where_expr: str, **kwargs: Any
+    ) -> list[dict]:
+        """List a collection filtered by one condition, written in both dialects.
+
+        For the few places this package asks the server a fixed question: the
+        caller gives the question in GrampsQL and in the newer language, and
+        the one the server speaks is sent.
+
+        Parameters
+        ----------
+        object_type : str
+            Key of :data:`ENDPOINTS`.
+        gql : str
+            The condition for a server older than 3.26.
+        where_expr : str
+            The same condition for 3.26 or later.
+        **kwargs
+            Anything else :meth:`list_objects` takes.
+
+        Returns
+        -------
+        list of dict
+            Matching objects.
+        """
+        if await self.uses_goql():
+            return await self.list_objects(object_type, where_expr=where_expr, **kwargs)
+        return await self.list_objects(object_type, gql=gql, **kwargs)
 
     async def create_object(self, object_type: str, payload: dict) -> dict:
         """Create one object.
@@ -685,6 +756,52 @@ class GrampsWebClient:
         """Return the instance's metadata, including object counts."""
         resp = await self._request("GET", "/api/metadata/")
         return resp.json()
+
+    async def api_version(self) -> tuple[int, int] | None:
+        """Return the server's gramps-webapi ``(major, minor)``, read at most every few minutes.
+
+        The answer decides which query dialect a request is written in (see
+        :mod:`gramps_evidence_mcp.goql`). It is re-read after
+        ``_API_VERSION_TTL`` seconds rather than kept for the life of the
+        process, so a server upgraded while this one runs is noticed without
+        a restart, as :meth:`require_supported_server` promises.
+
+        Returns
+        -------
+        tuple of int or None
+            None when the metadata does not state a version.
+
+        Raises
+        ------
+        GrampsApiError
+            If the metadata cannot be read.
+        """
+        now = time.monotonic()
+        if now - self._api_version_read_at < _API_VERSION_TTL:
+            return self._api_version
+        meta = await self.metadata()
+        webapi = meta.get("gramps_webapi") if isinstance(meta, dict) else None
+        self._api_version = parse_version((webapi or {}).get("version") or "")
+        self._api_version_read_at = now
+        return self._api_version
+
+    async def uses_goql(self) -> bool:
+        """Say whether the server speaks the 3.26 query dialect.
+
+        Returns
+        -------
+        bool
+            True on gramps-webapi 3.26 or later. A server that states no
+            version is taken to be an older one, and so is one whose version
+            could not be read, unless an earlier read succeeded.
+        """
+        try:
+            version = await self.api_version()
+        except (GrampsApiError, httpx.TransportError):
+            # The metadata read failed, not the query. Use what was last known
+            # (the old dialect if nothing was), and read again on the next call.
+            version = self._api_version
+        return uses_goql(version)
 
     async def require_supported_server(self) -> None:
         """Refuse a gramps-webapi older than ``MIN_SERVER_VERSION``, naming its version.
@@ -812,8 +929,11 @@ class GrampsWebClient:
                 raise  # never connected, so nothing was sent
             checksum = hashlib.md5(content).hexdigest()  # noqa: S324 - the server's own
             try:
-                found = await self.list_objects(
-                    "media", gql=f'checksum = "{checksum}"', keys="handle,gramps_id"
+                found = await self.list_where(
+                    "media",
+                    gql=f'checksum = "{checksum}"',
+                    where_expr=f"checksum == '{checksum}'",
+                    keys="handle,gramps_id",
                 )
             except (GrampsApiError, httpx.TransportError):
                 raise FailedWriteError(
@@ -1382,9 +1502,29 @@ class GrampsWebClient:
         ------
         GrampsApiError
             On a rejected column, a malformed clause, or any other 4xx/5xx.
+        QueryTranslationError
+            If the server is on 3.26 or later and part of the query has no
+            spelling in its dialect (see :mod:`gramps_evidence_mcp.goql`).
         """
         seg = ENDPOINTS[object_type]
-        resp = await self._request("POST", f"/api/{seg}/query/", json=body)
+        rewritten = await self.uses_goql()
+        if rewritten:
+            body = translate_query_body(body)
+        path = f"/api/{seg}/query/"
+        try:
+            resp = await self._request("POST", path, json=body)
+        except GrampsApiError as exc:
+            if not (rewritten and exc.status == 422 and _names_a_rewritten_part(exc.detail)):
+                raise
+            # The server judged the rewritten query, so it names where_expr
+            # even when the caller wrote where, select or order_by.
+            raise GrampsApiError(
+                422,
+                f"{exc.detail} (select, where and order_by were rewritten into the "
+                "3.26 language, which is why this names where_expr)",
+                method="POST",
+                path=path,
+            ) from exc
         data = resp.json()
         if isinstance(data, dict):
             rows = data.get("items") or []
@@ -1751,11 +1891,29 @@ class GrampsWebClient:
         return resp.json()
 
 
+def _names_a_rewritten_part(detail: str) -> bool:
+    """Whether a 422 is about the parts of a query that were rewritten for 3.26."""
+    return any(word in detail for word in ("where_expr", "select", "order_by"))
+
+
+def _leaf_strings(node: Any) -> list[str]:
+    """Every string in a nested dict/list, in order: a validator's field messages."""
+    if isinstance(node, str):
+        return [node]
+    if isinstance(node, dict):
+        node = list(node.values())
+    if isinstance(node, list):
+        return [text for item in node for text in _leaf_strings(item)]
+    return []
+
+
 def _detail(resp: httpx.Response) -> str:
     """Pull a human-readable explanation out of an error response body.
 
     gramps-webapi answers most errors ``{"error": {"code": 422, "message":
-    "..."}}``; the message inside is what a caller can act on. A body with no
+    "..."}}``; the message inside is what a caller can act on. 3.26 puts the
+    useful part of a rejected query one level down, under ``messages`` ("unknown
+    field 'x' ... known fields: ..."), so that is appended. A body with no
     explanation at all says so, rather than leaving the caller an empty string.
     """
     try:
@@ -1763,7 +1921,8 @@ def _detail(resp: httpx.Response) -> str:
         if isinstance(body, dict):
             inner = body.get("error")
             if isinstance(inner, dict) and inner.get("message"):
-                return str(inner["message"])
+                nested = _leaf_strings(inner.get("messages"))
+                return str(inner["message"]) + (": " + "; ".join(nested) if nested else "")
             text = str(body.get("message") or inner or body)
         else:
             text = str(body)

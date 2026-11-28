@@ -22,6 +22,7 @@ from typing import Any
 from urllib.parse import urlparse
 
 import httpx
+import pytest
 import respx
 
 from gramps_evidence_mcp import server
@@ -56,6 +57,14 @@ WIPE_ORDER = (
 def live_version() -> tuple[int, ...]:
     """The server's version as a tuple, e.g. (3, 21, 1); () when unknown."""
     return tuple(int(p) for p in re.findall(r"\d+", LIVE_VERSION)[:3])
+
+
+#: GrampsQL (the ``gql`` parameter) is gone from gramps-webapi 3.26, where
+#: ``where_expr`` replaced it. Tests of how GrampsQL behaves skip there; the
+#: same questions are asked in the new language in test_where_expr_live.py.
+needs_grampsql = pytest.mark.skipif(
+    live_version() >= (3, 26), reason="gramps-webapi 3.26 removed GrampsQL"
+)
 
 
 def loopback_url(url: str) -> bool:

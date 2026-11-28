@@ -41,18 +41,14 @@ async def test_unknown_report_is_an_error_envelope(tools):
     assert out["status"] == 404
 
 
-async def test_overrides_are_merged_over_the_defaults_not_substituted(tools):
-    """Reports take a whole option dict; a partial one makes most of them fail.
-
-    This is the property worth a test: setting maxgen must not drop pid,
-    living_people and off along with it.
-    """
+async def test_only_the_overrides_are_sent_and_the_server_fills_in_the_rest(tools):
+    """Sending the defaults back is what broke reports: the server fills them in itself,
+    and refuses a default it cannot read back (a ``pid`` of "") and any non-string."""
     await tools("run_report", report_id="ancestor_report", options={"maxgen": 4})
     _, params = tools.fake.report_runs[-1]
     sent = json.loads(params["options"])
-    assert sent["maxgen"] == 4
-    assert sent["pid"] == ""
-    assert sent["off"] == "print"
+    assert sent["maxgen"] == "4"
+    assert "pid" not in sent and "off" not in sent
 
 
 async def test_reports_leave_out_living_people_by_default(tools):
@@ -64,15 +60,14 @@ async def test_reports_leave_out_living_people_by_default(tools):
     out = await tools("run_report", report_id="ancestor_report")
     _, params = tools.fake.report_runs[-1]
     sent = json.loads(params["options"])
-    assert sent["living_people"] == 0
-    assert sent["maxgen"] == 10  # still the whole default dict
+    assert sent == {"living_people": "0"}  # the privacy option only, as the server wants it
     assert out["privacy_options"] == {"living_people": 0}
 
 
 async def test_a_caller_can_still_ask_for_living_people_in_a_report(tools):
     await tools("run_report", report_id="ancestor_report", options={"living_people": 2})
     _, params = tools.fake.report_runs[-1]
-    assert json.loads(params["options"])["living_people"] == 2
+    assert json.loads(params["options"])["living_people"] == "2"
 
 
 async def test_running_without_overrides_sends_no_option_string(tools):
@@ -127,7 +122,8 @@ async def test_creating_a_filter_sends_the_rules_and_combiner(tools):
         comment="Audit scope",
     )
     namespace, body = tools.fake.created_filters[-1]
-    assert namespace == "persons"
+    assert namespace == "people"
+    assert body["namespace"] == "Person"
     assert body["function"] == "or"
     assert body["rules"][0]["name"] == "IsDescendantOf"
     assert body["comment"] == "Audit scope"
@@ -141,8 +137,8 @@ async def test_created_filter_then_appears_in_the_list(tools):
         name="Scope",
         rules=[{"name": "IsDescendantOf", "values": ["I0001"]}],
     )
-    out = await tools("list_custom_filters", namespace="persons")
-    assert any(f["name"] == "Scope" for f in out["persons"])
+    out = await tools("list_custom_filters", namespace="people")
+    assert any(f["name"] == "Scope" for f in out["people"])
 
 
 async def test_deleting_a_filter_touches_only_the_definition(tools):
@@ -319,3 +315,99 @@ async def test_listing_tools_survive_an_empty_instance(tools, tool_name):
     tools.fake.filters = {}
     out = await tools(tool_name)
     assert "error" not in out
+
+
+@pytest.mark.parametrize(
+    ("given", "segment", "class_name"),
+    [
+        ("Person", "people", "Person"),
+        ("people", "people", "Person"),
+        ("Family", "families", "Family"),
+        ("families", "families", "Family"),
+        ("Repository", "repositories", "Repository"),
+        ("Media", "media", "Media"),
+        ("media", "media", "Media"),
+        ("Note", "notes", "Note"),
+    ],
+)
+async def test_a_filter_namespace_is_sent_as_the_server_spells_each_part(
+    tools, given, segment, class_name
+):
+    """The URL takes the plural and the body the class; adding an "s" gets only some right."""
+    out = await tools(
+        "create_filter",
+        namespace=given,
+        name="Spelling",
+        rules=[{"name": "HasTag", "values": ["x"], "regex": False}],
+    )
+    assert "error" not in out, out
+    sent_segment, body = tools.fake.created_filters[-1]
+    assert (sent_segment, body["namespace"]) == (segment, class_name)
+    assert out["namespace"] == class_name
+
+
+async def test_a_filter_is_deleted_by_either_spelling_of_its_namespace(tools):
+    await tools("delete_filter", namespace="Person", name="Scope")
+    await tools("delete_filter", namespace="people", name="Scope")
+    assert tools.fake.deleted_filters[-2:] == [("people", "Scope"), ("people", "Scope")]
+
+
+async def test_an_unknown_filter_namespace_is_refused_naming_the_real_ones(tools):
+    out = await tools("create_filter", namespace="unicorns", name="x", rules=[])
+    assert out["error"] == "unknown_namespace"
+    assert "Person (people)" in out["message"]
+    assert tools.fake.created_filters == []
+    assert (await tools("delete_filter", namespace="unicorns", name="x"))["error"] == (
+        "unknown_namespace"
+    )
+
+
+async def test_a_report_never_sends_the_output_file_option(tools):
+    """The server refuses a request that sets ``of`` -- even its own default for it."""
+    out = await tools("run_report", report_id="ancestor_report", options={"maxgen": 4})
+    assert "error" not in out, out
+    _, params = tools.fake.report_runs[-1]
+    assert "of" not in json.loads(params["options"])
+    assert "ignored_options" not in out
+
+
+async def test_an_output_file_the_caller_asks_for_is_dropped_and_said_so(tools):
+    out = await tools(
+        "run_report", report_id="ancestor_report", options={"of": "mine", "maxgen": 2}
+    )
+    assert "error" not in out, out
+    assert out["ignored_options"] == ["of"]
+    assert "of" not in json.loads(tools.fake.report_runs[-1][1]["options"])
+
+
+async def test_a_report_gets_only_what_changed_and_as_strings(tools):
+    out = await tools("run_report", report_id="ancestor_report", options={"maxgen": 4, "pid": "I1"})
+    assert "error" not in out, out
+    sent = json.loads(tools.fake.report_runs[-1][1]["options"])
+    assert sent == {"living_people": "0", "maxgen": "4", "pid": "I1"}
+    assert out["privacy_options"] == {"living_people": 0}
+
+
+async def test_a_report_with_no_options_sends_only_the_privacy_ones(tools):
+    out = await tools("run_report", report_id="ancestor_report")
+    assert "error" not in out, out
+    assert json.loads(tools.fake.report_runs[-1][1]["options"]) == {"living_people": "0"}
+
+
+async def test_a_boolean_report_option_is_spelt_as_gramps_does(tools):
+    tools.fake.reports[0]["options_dict"]["incl_private"] = True
+    await tools("run_report", report_id="ancestor_report")
+    assert json.loads(tools.fake.report_runs[-1][1]["options"])["incl_private"] == "False"
+
+
+async def test_a_report_option_of_none_is_dropped_and_a_list_is_joined_for_gramps(tools):
+    tools.fake.reports[0]["options_dict"]["gidlist"] = ""
+    out = await tools(
+        "run_report",
+        report_id="ancestor_report",
+        options={"pid": None, "maxgen": 2, "gidlist": ["I1", "I2"]},
+    )
+    assert "error" not in out, out
+    sent = json.loads(tools.fake.report_runs[-1][1]["options"])
+    assert "pid" not in sent
+    assert sent["gidlist"] == "I1 I2"
