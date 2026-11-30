@@ -5,7 +5,7 @@ before adding a tool that mutates, or before calling the API directly.
 
 **The claims here about the server are checked on every CI run**, with the
 exceptions below. The live suite (`tests/live`, see CONTRIBUTING.md) starts a
-throwaway gramps-webapi 3.21.1, 3.22.3 and 3.23.1 and runs `test_pitfalls_live.py`,
+throwaway gramps-webapi 3.21.1, 3.22.3, 3.23.1 and 3.26.0 and runs `test_pitfalls_live.py`,
 whose tests are named for these sections. Where the two versions differ, the
 section says so. Sections 4, 9, 10 and 11 describe this project's own code and
 are covered by the unit tests.
@@ -735,3 +735,104 @@ does not exist. Since the handle is the server's, a request that fails -- a
 Read from the 3.21.1 and 3.23.1 source on 2026-10-09. The live suite checks
 that a JSON body is stored as a `.json` file under a handle of the server's,
 and that a file sent in the `POST` is stored with its own checksum and mime.
+
+## 33. 3.26 rewrote the query body and removed GrampsQL
+
+gramps-webapi 3.26.0 changed two interfaces this package depends on, and a
+client written for 3.21 to 3.25 fails on both:
+
+- **`POST /api/<collection>/query/`.** Up to 3.25.3 `select` takes columns or
+  `{"json_path": [...], "as": ...}` objects, `where` a list of
+  `{"column", "op", "value"}` clauses, and `order_by` `{"column", "direction"}`
+  objects. 3.26 takes strings only: `select` entries are paths with an optional
+  `as` alias (`primary_name.surname_list[0].surname as surname`), the filter is
+  one `where_expr` expression, and `order_by` entries are paths with a leading
+  `-` for descending. The old body is answered with HTTP 422, `select: 9: Not a
+  valid string` and `where: Unknown field`. The paths are the ones the older
+  `json_path` lists spelled, joined by dots, so a relationship (`birth.date`,
+  `father.birth.date`) and a date's year (`date.dateval[2]`) read the same.
+- **`?gql=` on a list.** Removed: 3.26 answers it with 422. A list is filtered
+  with `rules` instead, `{"rules": [{"name": "MatchesQuery", "values":
+  [<expression>]}]}`, which also answers `X-Total-Count`.
+
+Both expressions are in the language of
+[gramps-object-query-language](https://github.com/dsblank/gramps-object-query-language)
+(`docs/where_expr.md`): Python-like, `==` for equals, text in quotes, `and`,
+`or`, `not`, `in [...]`, `like(f, 'a%')` and `regex(f, '^a')` as functions. The
+tools keep the older interface, and `goql.py` rewrites a body for a server that
+wants the newer one; the version comes from `GET /api/metadata/`, kept five
+minutes. Where the older form has no spelling in the new one, the tool answers
+`unsupported_query` and says what to write, rather than sending something the
+server would answer with a 422:
+
+- **`contains`.** A plain list of values takes no condition in the new language,
+  so "this list holds that handle" is asked through the collection the list
+  points at, `any(x.handle == 'h' for x in notes)`. That covers `note_list`,
+  `citation_list`, `media_list`, `tag_list`, `family_list` and
+  `parent_family_list`, and nothing else.
+- **A list inside a list.** `any(a.type.string == 'x' for r in event_ref_list for
+  a in r.attribute_list)` is refused by the server (one `for` clause only, and
+  the thing looped over must be a collection or a field of the record). The
+  check that looks up an event-reference attribute name in the tree needs it,
+  so on 3.26 it finds nothing and the name is used as the caller wrote it.
+- **GrampsQL's `.any.`, `get_<type>` and `.length`.** Not translated: they have
+  no one-to-one spelling. `query_objects` takes `where_expr` for 3.26 and
+  refuses `gql` there.
+
+Two smaller differences. A flag such as `private` comes back as a boolean
+(`false`), where 3.21 gave `0`; nothing here compares one with a number. And the
+default columns of a person query are the same nine on 3.21.1 and 3.26.0, so
+`_PERSON_COLUMNS` is still the list.
+
+Read from the 3.22.3, 3.23.1, 3.24.0, 3.25.3 and 3.26.0 wheels on 2026-11-27
+(`object_query.py` takes `json_path` and `base.py` takes `gql` through 3.25.3,
+neither in 3.26.0), and run against a live 3.26.0 server: the same queries
+return the same counts as on 3.21.1, living people are still withheld, and
+every refusal above answered as described. The live suite runs 3.26.0 too
+(`tests/live/server-3.26.0.txt`); `test_where_expr_live.py` asks each form of
+the translation of a real server, and the tests of GrampsQL skip there.
+
+What else 3.26.0 changed that the live suite found, and what the tests do:
+
+- **A rejected expression says why one level down.** The answer is `422`,
+  `"Invalid 'where_expr'"`, with the reason (`unknown field 'x' on Person --
+  known fields: ...`) under `messages`; `_detail` reads it from there. Where
+  3.21 to 3.23 answered `500` for a list compared with `==` (section 13), 3.26
+  answers `422`.
+- **`If-Match` half works.** The ETag of an uncompressed (`identity`) read now
+  matches on a `PUT`; a gzip one still does not (section 6).
+- **Comparing an event's type depends on the query language's version.**
+  gramps-object-query-language 0.5.12 compares `type.string` and `type` as
+  section 12 says (nothing matches); 0.5.23, which the lock file installs,
+  fills `string` for a standard type and matches. `type.value` works on both.
+- **A DNA association carries `distance`**, the steps to the common ancestor.
+
+## 34. Report options and filter namespaces
+
+Two requests that the unit tests passed and a real server refused, found by
+running every write tool against 3.26.0 (`test_tools_live.py` now does).
+
+- **A filter's namespace has two spellings.** `POST /api/filters/<namespace>`
+  takes the plural collection (`people`, `families`, `media`); the body's
+  `namespace` takes the class (`Person`, `Family`, `Media`). `persons` is a 404
+  and `people` in the body is a 422. Adding an "s" to a class name is right for
+  only some of them (`Place` to `places`, but not `Family`, `Repository`,
+  `Media` or `Person`), so both come from `ENDPOINTS`.
+- **A report's options.** `GET /api/reports/<id>` reports `of`, the output
+  file, among its default options, and `POST .../file` answers `422` with no
+  message for any request that has an `of` (`reports.py`: `abort(422)`). It also
+  checks every option it is given: the name must exist, the value must be a
+  string (`"True"`/`"False"` for a boolean, `"4"` for a number, so `linechars: 72`
+  is a 422), and one that names a person, family, note or media must name a real
+  one, so the default `pid` of `""` is refused. It fills in the defaults itself,
+  so a request carries only what changed. All of this was seen on 3.21.1 and
+  3.26.0 on 2026-11-29; sending the whole default dict back, as this package once
+  did, failed on both.
+- **A report's default format is not one a 3.21 to 3.23 server can make.** The
+  default `off` is `print`, and those servers answer `500`, `MIME type .print not
+  found`, for it; name a real format (`html`, `pdf`, `txt`). 3.26 accepts the
+  default.
+- **Custom filters need a directory the server does not make.** They are written
+  to `GRAMPSHOME/gramps/gramps60/custom_filters.xml`; where that directory is
+  missing, creating a filter is a `500` (`FileNotFoundError`). The official image
+  has it, and `tests/live/start_server.sh` now makes it.

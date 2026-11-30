@@ -31,6 +31,7 @@ import respx
 
 from gramps_evidence_mcp.client import ENDPOINTS, GrampsWebClient
 from gramps_evidence_mcp.config import Config
+from gramps_evidence_mcp.goql import parse_version, uses_goql
 from gramps_evidence_mcp.service import GrampsService
 
 _SEG_TO_TYPE = {seg: typ for typ, seg in ENDPOINTS.items()}
@@ -193,6 +194,75 @@ def _sortval(date: dict) -> int:
     )
 
 
+def _goql_steps(text: str) -> list:
+    """A dotted path as steps: ``a.b[0].c`` is ``["a", "b", 0, "c"]``."""
+    return [int(i) if i else name for name, i in re.findall(r"(\w+)|\[(\d+)\]", text)]
+
+
+def _goql_like(value: Any, pattern: str) -> bool:
+    regex = re.escape(str(pattern)).replace("%", ".*").replace("_", ".")
+    return (
+        value is not None and re.fullmatch(regex, str(value), re.IGNORECASE | re.DOTALL) is not None
+    )
+
+
+def _goql_regex(value: Any, pattern: str) -> bool:
+    return value is not None and re.search(str(pattern), str(value)) is not None
+
+
+class _GoqlAttrs:
+    """A stored dict read with dots, as ``where_expr`` writes it; absent is None."""
+
+    def __init__(self, data: dict):
+        self._data = data
+
+    def __getattr__(self, name: str) -> Any:
+        return _goql_wrap(self._data.get(name))
+
+
+def _goql_wrap(value: Any) -> Any:
+    if isinstance(value, dict):
+        return _GoqlAttrs(value)
+    if isinstance(value, list):
+        return [_goql_wrap(v) for v in value]
+    return value
+
+
+class _GoqlScope(dict):
+    """The names a ``where_expr`` may use: the object's fields, read on demand."""
+
+    def __init__(self, column):
+        super().__init__()
+        self._column = column
+
+    def __missing__(self, name: str) -> Any:
+        return _goql_wrap(self._column(name))
+
+
+_FILTER_SEGMENTS = {
+    "people",
+    "families",
+    "events",
+    "places",
+    "citations",
+    "sources",
+    "repositories",
+    "media",
+    "notes",
+}
+_FILTER_CLASSES = (
+    "Person",
+    "Family",
+    "Event",
+    "Place",
+    "Citation",
+    "Source",
+    "Repository",
+    "Media",
+    "Note",
+)
+
+
 def _sort_key(value: Any) -> tuple:
     """Order as SQL does: missing values first, then by value."""
     return (value is not None, value if value is not None else 0)
@@ -257,9 +327,15 @@ class FakeGramps:
         self.reindex_calls: list[dict[str, str]] = []
         #: Bodies posted to a /query/ endpoint, newest last.
         self.query_bodies: list[tuple[str, dict]] = []
+        #: Expressions sent in a ``MatchesQuery`` rule, newest last. The fake
+        #: does not run them (that is the query language's job, checked
+        #: against a real 3.26 server); it keeps them for a test to read.
+        self.match_queries: list[str] = []
         #: object type -> rows the next structured query returns.
         self.query_rows: dict[str, list[dict]] = {}
         self.query_cursor: Any = None
+        #: A body the next structured queries are answered with, as a 422.
+        self.query_rejection: dict | None = None
         #: What GET /api/facts/ returns: one entry per statistic.
         self.facts: list[dict] = [
             {
@@ -285,7 +361,15 @@ class FakeGramps:
                 "name": "Ahnentafel Report",
                 "description": "Produces a textual ancestral report",
                 "report_modes": ["standard"],
-                "options_dict": {"pid": "", "maxgen": 10, "living_people": 99, "off": "print"},
+                # ``of`` is the output file: the server reports a default for it and
+                # then refuses any request that sets it (HTTP 422).
+                "options_dict": {
+                    "pid": "",
+                    "maxgen": 10,
+                    "living_people": 99,
+                    "of": "Ahnentafel Report Tree",
+                    "off": "print",
+                },
             }
         ]
         #: Query params each run_report call was made with.
@@ -657,6 +741,8 @@ class FakeGramps:
                 return httpx.Response(404, json={"message": "unknown collection"})
             body = json.loads(request.content or b"{}")
             self.query_bodies.append((typ_q, body))
+            if self.query_rejection is not None:
+                return httpx.Response(422, json=self.query_rejection)
             if typ_q in self.query_rows:
                 # Canned, for tests of what the service does with an answer.
                 rows = list(self.query_rows[typ_q])
@@ -681,6 +767,21 @@ class FakeGramps:
         m_repf = re.match(r"^/api/reports/([^/]+)/file$", path)
         if m_repf and method == "POST":
             self.report_runs.append((m_repf.group(1), dict(request.url.params)))
+            options = json.loads(request.url.params.get("options") or "{}")
+            if "of" in options:
+                return httpx.Response(422, json={"code": 422, "status": "Unprocessable Entity"})
+            # Every server checks each option: a known name, given as a string.
+            known = self.reports[0]["options_dict"]
+            for key, value in options.items():
+                reason = (
+                    f"Unknown report option {key}"
+                    if key not in known
+                    else "Report options must be provided as strings"
+                    if not isinstance(value, str)
+                    else None
+                )
+                if reason:
+                    return httpx.Response(422, json={"error": {"code": 422, "message": reason}})
             body: dict = {"file_name": f"{m_repf.group(1)}.pdf"}
             if self.report_task_id:
                 body["task"] = {"id": self.report_task_id}
@@ -694,6 +795,14 @@ class FakeGramps:
             )
         if m_filt and method == "POST":
             body = json.loads(request.content or b"{}")
+            # The URL names the plural collection; "persons" is a 404. The body's
+            # namespace is the class, and "people" there is a 422.
+            if m_filt.group(1) not in _FILTER_SEGMENTS:
+                return httpx.Response(404, json={"code": 404, "status": "Not Found"})
+            if body.get("namespace") not in (None, *_FILTER_CLASSES):
+                return httpx.Response(
+                    422, json={"error": {"code": 422, "message": "Must be one of: Person, ..."}}
+                )
             self.created_filters.append((m_filt.group(1), body))
             self.filters.setdefault(m_filt.group(1), {"filters": [], "rules": []})[
                 "filters"
@@ -1347,6 +1456,14 @@ class FakeGramps:
             objs = [o for o in objs if o["handle"] in wanted]
         if params.get("rules"):
             rules = json.loads(params["rules"])
+            # 3.26 filters a list through a MatchesQuery rule where 3.25 had
+            # gql. It matches everything here; see ``match_queries``.
+            self.match_queries += [
+                r["values"][0] for r in rules.get("rules", []) if r.get("name") == "MatchesQuery"
+            ]
+            rules = dict(
+                rules, rules=[r for r in rules.get("rules", []) if r.get("name") != "MatchesQuery"]
+            )
             unknown = sorted({r.get("name") for r in rules.get("rules", [])} - {"HasTag"})
             if unknown:
                 return httpx.Response(400, json={"message": f"the fake has no rule {unknown}"})
@@ -1424,6 +1541,8 @@ class FakeGramps:
         are the object's own top-level fields plus a person's ``surname`` and
         ``given_name``; the server has more, which no test uses.
         """
+        if uses_goql(parse_version(self.metadata["gramps_webapi"]["version"])):
+            return self._query_goql(typ, body)
         found = list(self.store[typ].values())
         for cond in body.get("where") or []:
             found = [o for o in found if self._holds(typ, o, cond)]
@@ -1434,6 +1553,52 @@ class FakeGramps:
             )
         select = body.get("select") or ["handle", "gramps_id"]
         return [self._project(typ, o, select) for o in found]
+
+    def _query_goql(self, typ: str, body: dict) -> list[dict]:
+        """Answer a 3.26 structured query: path-string select, where_expr, signed order_by.
+
+        ``where_expr`` is Python, so it is run as Python over the object, with
+        the engine's functions beside it and a missing value matching nothing.
+        What the fake cannot run (``any(... for x in notes)``, a field the
+        object lacks) fails the test loudly instead of answering wrongly.
+        """
+        found = list(self.store[typ].values())
+        if body.get("where_expr"):
+            found = [o for o in found if self._goql_holds(typ, o, body["where_expr"])]
+        for key in reversed(body.get("order_by") or []):
+            steps = _goql_steps(key.lstrip("-"))
+            found.sort(
+                key=lambda o, st=steps: _sort_key(self._column_steps(typ, o, st)),
+                reverse=key.startswith("-"),
+            )
+        rows = []
+        for obj in found:
+            row: dict = {}
+            for entry in body.get("select") or ["handle", "gramps_id"]:
+                text, _, alias = entry.partition(" as ")
+                row[alias or text] = self._column_steps(typ, obj, _goql_steps(text))
+            rows.append(row)
+        return rows
+
+    def _column_steps(self, typ: str, obj: dict, steps: list) -> Any:
+        """A dotted path as the engine reads it: one name is a column, more is a json_path."""
+        return self._column(typ, obj, steps[0]) if len(steps) == 1 else self._walk(typ, obj, steps)
+
+    def _goql_holds(self, typ: str, obj: dict, expr: str) -> bool:
+        """Run one ``where_expr`` over one object."""
+        # A relationship (birth, father) and an event's type are crossed or
+        # converted the way a json_path is; any other name is a plain column.
+        crossed = ("birth", "death", "father", "mother", "type")
+        scope = _GoqlScope(
+            lambda name: (
+                self._walk(typ, obj, [name]) if name in crossed else self._column(typ, obj, name)
+            )
+        )
+        env = {"__builtins__": {}, "like": _goql_like, "regex": _goql_regex, "len": len}
+        try:
+            return bool(eval(expr, env, scope))  # noqa: S307 - a test's own expression
+        except TypeError:
+            return False  # an absent value takes part in no comparison
 
     def _column(self, typ: str, obj: dict, column: Any) -> Any:
         """A named column or a json_path, as the engine reads it from storage."""

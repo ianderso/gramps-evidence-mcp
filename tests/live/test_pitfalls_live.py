@@ -17,7 +17,7 @@ import pytest
 from gramps_evidence_mcp.client import GrampsApiError, new_handle
 from gramps_evidence_mcp.mapping import MOD_FROM, MOD_SPAN, parse_date
 
-from .harness import live_version
+from .harness import live_version, needs_grampsql
 
 
 async def _person(client, given="Ada", surname="Wren", **extra) -> dict:
@@ -122,7 +122,9 @@ async def test_6_if_match_refuses_even_a_fresh_etag(live):
 
     If this fails, gramps-webapi has fixed it: make ``_mutate()`` send the
     ETag of its read, re-applying the edit once on 412, and update
-    docs/PITFALLS.md section 6.
+    docs/PITFALLS.md section 6. 3.26 has fixed it half way: the tag of an
+    uncompressed (``identity``) read now matches, a gzip one still does not, and
+    a client that cannot choose its encoding cannot rely on either.
     """
     client = live.client
     person = await _person(client)
@@ -133,7 +135,9 @@ async def test_6_if_match_refuses_even_a_fresh_etag(live):
         etag = read.headers.get("ETag")
         assert etag, "the server sends an ETag on a read"
         resp = await client._http.put(path, json=read.json(), headers={**headers, "If-Match": etag})
-        assert resp.status_code == 412, (encoding, resp.status_code)
+        # 3.26 accepts the tag of an uncompressed read; a gzip one is still refused.
+        accepted = live_version() >= (3, 26) and encoding == "identity"
+        assert resp.status_code == (200 if accepted else 412), (encoding, resp.status_code)
     resp = await client._http.put(path, json=read.json(), headers={**headers, "If-Match": "*"})
     assert resp.status_code == 200
 
@@ -141,6 +145,7 @@ async def test_6_if_match_refuses_even_a_fresh_etag(live):
 # --------------------------------------------------------------------------- #
 # 7: GrampsQL
 # --------------------------------------------------------------------------- #
+@needs_grampsql
 async def test_7_grampsql_equality_is_a_single_equals(live):
     client = live.client
     await _source_with_citation(client)
@@ -150,6 +155,7 @@ async def test_7_grampsql_equality_is_a_single_equals(live):
     assert exc.value.status == 422
 
 
+@needs_grampsql
 async def test_7_grampsql_substring_and_length(live):
     client = live.client
     await _source_with_citation(client)
@@ -157,18 +163,21 @@ async def test_7_grampsql_substring_and_length(live):
     assert await client.list_objects("source", gql="media_list.length = 0")
 
 
+@needs_grampsql
 async def test_7_a_field_the_object_lacks_matches_nothing_without_error(live):
     client = live.client
     await _source_with_citation(client)
     assert await client.list_objects("citation", gql="bogus_field = 1") == []
 
 
+@needs_grampsql
 async def test_7_event_type_is_not_reachable_from_grampsql(live):
     client = live.client
     await _event(client, "Birth")
     assert await client.list_objects("event", gql='type = "Birth"') == []
 
 
+@needs_grampsql
 async def test_7_a_source_has_no_citation_list_to_measure(live):
     """Citations point at their source; a source holds no list of them.
 
@@ -181,6 +190,7 @@ async def test_7_a_source_has_no_citation_list_to_measure(live):
     assert await client.list_objects("source", gql="citation_list.length = 0") == []
 
 
+@needs_grampsql
 async def test_7_booleans_compare_as_integers(live):
     client = live.client
     await _person(client, private=True)
@@ -266,13 +276,22 @@ async def test_12_event_type_is_an_integer_to_the_query_engine(live):
             "where": [{"column": {"json_path": ["type", "string"]}, "op": "eq", "value": "Birth"}],
         },
     )
-    assert rows == []
+    if live_version() >= (3, 26):
+        # gramps-object-query-language 0.5.12 (which 3.26.0 first installed) answers
+        # nothing here; 0.5.23 fills ``string`` for a standard type and finds it.
+        assert rows in ([], [{"handle": birth["handle"]}])
+    else:
+        assert rows == []
 
     whole_column = {"select": ["handle"], "where": [{"column": "type", "op": "eq", "value": 12}]}
     if live_version() >= (3, 22):
         # Accepted, but compared as the whole {"string", "value"} object.
         rows, _, _ = await client.structured_query("event", whole_column)
-        assert rows == []
+        if live_version() >= (3, 26):
+            # 0.5.23 of the query language compares a type to its number too.
+            assert rows in ([], [{"handle": birth["handle"]}])
+        else:
+            assert rows == []
     else:
         with pytest.raises(GrampsApiError) as exc:
             await client.structured_query("event", whole_column)
@@ -309,7 +328,7 @@ async def test_13_a_path_the_object_lacks(live):
         with pytest.raises(GrampsApiError) as exc:
             await client.structured_query("person", query)
         assert exc.value.status == 422
-        assert "known fields" in str(exc.value)
+        assert "known fields" in str(exc.value)  # 3.26's is read from the nested messages
     else:
         rows, _, _ = await client.structured_query("person", query)
         assert rows == []
@@ -336,7 +355,8 @@ async def test_13_a_list_value_is_a_server_error_except_with_in(live, path, op, 
                 "where": [{"column": {"json_path": path}, "op": op, "value": value}],
             },
         )
-    assert exc.value.status == 500
+    # 3.26 checks the expression before running it, and answers 422.
+    assert exc.value.status == (422 if live_version() >= (3, 26) else 500)
 
 
 async def test_13_contains_finds_a_value_in_a_list_and_in_takes_a_list(live):
@@ -751,6 +771,7 @@ async def test_26_every_vocabulary_the_tools_match_is_served(live):
 # --------------------------------------------------------------------------- #
 # 7: GrampsQL over a list
 # --------------------------------------------------------------------------- #
+@needs_grampsql
 async def test_7_tilde_on_a_list_compares_the_list_and_any_reaches_the_items(live):
     client = live.client
     note = await client.create_object(
@@ -868,6 +889,7 @@ async def test_29_an_event_reference_attribute_name_joins_no_vocabulary(live):
     assert name not in json.dumps(await client.types())
 
 
+@needs_grampsql
 async def test_29_grampsql_finds_a_custom_name_on_any_event_reference(live):
     """A type is an object to GrampsQL: a custom name in ``string``, a standard
     one with ``string`` empty; ``=`` ignores case."""

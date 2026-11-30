@@ -376,7 +376,8 @@
     "limit",
     "object_type",
     "page",
-    "sort"
+    "sort",
+    "where_expr"
   ],
   "query_records": [
     "after",

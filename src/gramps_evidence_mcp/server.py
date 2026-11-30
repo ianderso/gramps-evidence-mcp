@@ -1312,9 +1312,18 @@ async def query_objects(
         description="One of: person, family, event, place, source, citation, "
         "repository, media, note, tag."
     ),
+    where_expr: str | None = Field(
+        default=None,
+        description="The filter on gramps-webapi 3.26 or later, which removed gql. "
+        "Python-like: '==' for equality, text in single quotes, and/or/not, "
+        "'in [..]', like(f, 'a%'), regex(f, '^a'), len(list). Example: "
+        "\"primary_name.surname_list[0].surname == 'Smith'\". Refused on an "
+        "older server, which has gql instead.",
+    ),
     gql: str | None = Field(
         default=None,
-        description="GrampsQL filter, applied server-side over the RAW object "
+        description="The filter on gramps-webapi 3.25 or earlier (3.26 removed it: "
+        "use where_expr there). GrampsQL, applied server-side over the RAW object "
         "JSON. Single '=' for equality (NOT '=='), '~' for substring, "
         "'<list>.length' for sizes, combined with AND/OR. Examples: "
         "'confidence >= 3 AND page = \"\"' (high-confidence citations with no "
@@ -1328,7 +1337,8 @@ async def query_objects(
         "TRAPS: a field the object lacks is not an error, it matches nothing "
         "-- event 'type' is one (use query_records). Booleans compare as 0/1: "
         "'private = 1', never 'private = true'. A query reads the whole "
-        "collection, so each OR'd condition adds time.",
+        "collection, so each OR'd condition adds time. Refused on gramps-webapi "
+        "3.26 or later.",
     ),
     gramps_ids: list[str] | None = Field(
         default=None, description="Fetch these specific gramps_ids (e.g. ['S0001','S0002'])."
@@ -1374,6 +1384,7 @@ async def query_objects(
             return await svc.query_objects(
                 object_type,
                 gql=gql,
+                where_expr=where_expr,
                 gramps_ids=gramps_ids,
                 handles=handles,
                 keys=keys,
@@ -2344,8 +2355,8 @@ async def list_custom_filters(
 @mcp.tool(annotations=ADDS)
 async def create_filter(
     namespace: str = Field(
-        description="Singular, capitalised: Person, Family, Event, Place, "
-        "Citation, Source, Repository, Media, Note."
+        description="Person, Family, Event, Place, Citation, Source, Repository, "
+        "Media or Note. The plural (people, families, ...) is accepted too."
     ),
     name: str = Field(description="Filter name, used to apply it later."),
     rules: list = Field(
@@ -2371,7 +2382,9 @@ async def create_filter(
 
 @mcp.tool(annotations=REMOVES)
 async def delete_filter(
-    namespace: str = Field(description="Plural namespace, e.g. 'people'."),
+    namespace: str = Field(
+        description="The filter's namespace, e.g. 'people' or 'Person' (either is accepted)."
+    ),
     name: str = Field(description="Name of the filter to delete."),
 ) -> dict:
     """Delete a saved custom filter.

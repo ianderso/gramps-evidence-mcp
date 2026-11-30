@@ -202,3 +202,18 @@ def test_the_servers_own_message_is_what_an_api_error_says():
     assert _detail(httpx.Response(404, json={"message": "no such task"}, request=request)) == (
         "no such task"
     )
+
+
+def test_a_3_26_rejection_names_what_the_validator_said_one_level_down():
+    """3.26 answers "Invalid 'where_expr'" and puts the useful part under messages."""
+    request = httpx.Request("POST", "http://testserver/api/people/query/")
+    body = {
+        "error": {
+            "code": 422,
+            "message": "Invalid 'where_expr'",
+            "messages": {"json": {"where_expr": ["unknown field 'bogus' -- known fields: a, b"]}},
+        }
+    }
+    assert _detail(httpx.Response(422, json=body, request=request)) == (
+        "Invalid 'where_expr': unknown field 'bogus' -- known fields: a, b"
+    )

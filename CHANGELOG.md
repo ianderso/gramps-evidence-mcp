@@ -8,6 +8,67 @@ adding one is a minor release.
 
 ## [Unreleased]
 
+### Added
+
+- Support for gramps-webapi 3.26. That release replaced the structured-query
+  request body and removed GrampsQL, so on it `query_records` answered every
+  query with HTTP 422 and `query_objects` could not filter at all
+  (`docs/PITFALLS.md` section 33). The server's version is read from its
+  metadata, and a body is rewritten into the new dialect only for a server
+  that speaks it (`gramps_evidence_mcp/goql.py`): the tools keep one
+  interface, and 3.21 to 3.25 are sent exactly what they were before.
+- `query_objects` takes `where_expr`, the 3.26 replacement for `gql`: a
+  Python-like expression, sent as a `MatchesQuery` rule. On 3.26 `gql` is
+  refused at once, with the replacement named, and `where_expr` is refused on
+  an older server, which has `gql`. Adding a parameter is a minor release.
+- gramps-webapi 3.26.0 joins the live CI suite (`tests/live/server-3.26.0.txt`),
+  with live tests of `where_expr` and the translation, and the tests of
+  GrampsQL skip on it. The fake answers the 3.26 query body.
+
+### Changed
+
+- A server's rejection of a query now carries its reason in the error: 3.26
+  puts it under `messages`, and the error had said only "Invalid 'where_expr'". A
+  query written as `where`, `select` or `order_by` and rejected says it was
+  rewritten, so the mention of `where_expr` is not a surprise.
+- The stub that stands in for a withheld person says why (flagged private, or
+  probably living with no death and no birth year or a recent one) and how to
+  include them (`include_private`), where it had said only "fetch directly by id".
+- `query_objects` describes `where_expr` before `gql`, and says which servers
+  take which.
+- The media checksum lookup, which finds a file already uploaded, is written in
+  whichever of the two query languages the server speaks.
+
+### Fixed
+
+- `create_filter` answered 404 for `Person`, `Family`, `Repository` and `Media`: it
+  built the URL by adding an "s" to the namespace (`persons`, `familys`,
+  `repositorys`, `medias`), where the server's collections are `people`, `families`,
+  `repositories` and `media`. The URL and the body's class name (`Person`) now
+  both come from one lookup, either spelling is accepted by `create_filter` and
+  `delete_filter`, and an unknown namespace is refused naming the real ones.
+  Found by running every write tool against a 3.26.0 server; it is not new in
+  3.26.
+- `run_report` answered 422 whenever it sent options, which was nearly always: it
+  sent the report's whole option dict back, and servers refuse any request that
+  sets `of` (the output file), including the default they report for it, and want
+  every option as a string, numbers and booleans included. A person option must
+  also name a real person, so the default `pid` of "" is refused. Only the options
+  that were changed, plus the privacy ones, are sent now, as strings, and `of`
+  never (one the caller gives is dropped, and the result says so). Seen on 3.21.1
+  and 3.26.0; the fake now refuses the same requests.
+
+### Known limits on 3.26
+
+- Naming an event-reference attribute type that no other record carries no
+  longer reuses the tree's own capitalisation of it: finding it takes a
+  condition on a list inside a list, which the new language cannot express.
+  The name is used as given.
+- The `contains` operator of `query_records` works on the lists of handles
+  (`note_list`, `citation_list`, `media_list`, `tag_list`, `family_list`,
+  `parent_family_list`); on any other field it is refused, saying what to
+  write in `where_expr` instead.
+
 ## [2.3.0] — 2026-10-09
 
 ### Added

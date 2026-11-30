@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from gramps_evidence_mcp.privacy import LIVING_THRESHOLD_YEARS, assess
+from gramps_evidence_mcp.privacy import LIVING_THRESHOLD_YEARS, assess, redacted_stub
 
 NOW = 2026
 
@@ -42,3 +42,11 @@ def test_an_undated_death_is_still_a_recorded_death():
     v = assess(private_flag=False, birth_year=1950, death_year=None, current_year=2026, died=True)
     assert v.is_probably_living is False
     assert v.restricted is False
+
+
+def test_a_withheld_person_stub_says_why_and_how_to_include_them():
+    stub = redacted_stub("I1", "h1")
+    assert stub["redacted"] is True and stub["reason"] == "living-or-private"
+    assert "probably living" in stub["note"]
+    assert "include_private" in stub["note"]
+    assert "get_person" in stub["note"]
